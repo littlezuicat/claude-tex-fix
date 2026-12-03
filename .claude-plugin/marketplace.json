@@ -1,0 +1,5 @@
+{
+  "name": "claude-tex-fix",
+  "owner": { "name": "littlezuicat" },
+  "plugins": [{ "name": "tex-fix", "source": "./" }]
+}
