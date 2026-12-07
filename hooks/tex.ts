@@ -80,10 +80,18 @@ const unescape = (tex: string) =>
     .replace(/(?<!\\)\\\{/g, '\\lbrace ')
     .replace(/(?<!\\)\\\}/g, '\\rbrace ')
 
+// The desktop renderer refuses inline math that reads like an ALL_CAPS
+// variable name ($RM_0$, $R_N$ drawn as text while $R_0$, $R_k$ render).
+// Bracing one-character subscripts (RM_0 → RM_{0}) draws the same in KaTeX
+// and no longer looks like a name. \_ (a literal underscore) is left alone.
+const braceSubs = (tex: string) => tex.replace(/(?<!\\)_([A-Za-z0-9])(?![A-Za-z0-9])/g, '_{$1}')
+
+const mathBody = (tex: string) => braceSubs(unescape(tex))
+
 const wrap = (tex: string, mode: Mode, display = false) => {
   const body = tex.trim()
   if (mode === 'code') return body.includes('`') ? tex : '`' + body + '`'
-  return display ? `\n\n$$\n${unescape(body)}\n$$\n\n` : `$${unescape(body)}$`
+  return display ? `\n\n$$\n${mathBody(body)}\n$$\n\n` : `$${mathBody(body)}$`
 }
 
 // $a$ = $b$ → $a = b$, so a formula broken by spaces reads as one.
@@ -108,7 +116,7 @@ function plain(text: string, mode: Mode): string {
     if (bracket !== undefined) return texish(bracket) || /[=+]/.test(bracket) ? to(wrap(bracket, mode, true)) : whole
     if (dollar !== undefined) {
       if (mode === 'code') return texish(dollar) ? to(wrap(dollar, mode)) : whole
-      const fixed = unescape(dollar)
+      const fixed = mathBody(dollar)
       return fixed === dollar ? whole : to(`$${fixed}$`)
     }
     if (bare !== undefined) return bareIsTex(bare) ? to(wrap(bare, mode)) : whole

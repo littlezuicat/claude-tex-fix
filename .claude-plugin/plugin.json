@@ -1,6 +1,6 @@
 {
   "name": "tex-fix",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Render LaTeX in Claude Code replies on the desktop app: bare TeX, $$…$$, \\(…\\) and \\[…\\] are rewritten into the forms the transcript draws as math, so underscores are no longer eaten as emphasis.",
   "author": { "name": "littlezuicat" },
   "license": "MIT",
