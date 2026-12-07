@@ -13,6 +13,8 @@
 // mode 'math': the forms above (surfaces with KaTeX).
 // mode 'code': wrap in `…` (surfaces without math: keeps the text intact).
 
+import { CJK, MAX_INLINE, hasSignal, inlineGuard, isArith, outsideBraces, readsAsProse, unbalanced } from './guard'
+
 export type Mode = 'math' | 'code'
 
 const CMDS = [
@@ -74,11 +76,14 @@ const bareIsTex = (s: string) =>
 // Inside inline math the markdown parser still reads \| \{ \} as escaped
 // punctuation and then drops the whole formula (seen with $\|x\|_2$).
 // KaTeX's named forms mean the same and carry no escape.
+// A command name takes a space after it only when a letter follows: the
+// transcript refuses inline math that ends in whitespace ($\rbrace $).
+const command = (name: string, next: string | undefined) => name + (/[A-Za-z]/.test(next ?? '') ? ' ' : '')
+
+const NAMED: Record<string, string> = { '|': '\\Vert', '{': '\\lbrace', '}': '\\rbrace' }
+
 const unescape = (tex: string) =>
-  tex
-    .replace(/(?<!\\)\\\|/g, '\\Vert ')
-    .replace(/(?<!\\)\\\{/g, '\\lbrace ')
-    .replace(/(?<!\\)\\\}/g, '\\rbrace ')
+  tex.replace(/(?<!\\)\\([|{}])/g, (_, c: string, at: number, s: string) => command(NAMED[c], s[at + 2]))
 
 // The desktop renderer refuses inline math that reads like an ALL_CAPS
 // variable name ($RM_0$, $R_N$ drawn as text while $R_0$, $R_k$ render).
@@ -88,10 +93,67 @@ const braceSubs = (tex: string) => tex.replace(/(?<!\\)_([A-Za-z0-9])(?![A-Za-z0
 
 const mathBody = (tex: string) => braceSubs(unescape(tex))
 
+// Runs of four or more letters outside braces read as prose to the guard:
+// an empty group every three letters (Loss → Los{}s) draws the same.
+function splitWords(tex: string): string {
+  let out = ''
+  let depth = 0
+  let run = 0
+  for (let i = 0; i < tex.length; i++) {
+    const c = tex[i]
+    if (c === '\\') {
+      const name = /^\\(?:[A-Za-z]+|.)/.exec(tex.slice(i))![0]
+      out += name
+      i += name.length - 1
+      run = 0
+      continue
+    }
+    if (c === '{') depth++
+    else if (c === '}' && depth > 0) depth--
+    if (depth === 0 && /\p{L}/u.test(c)) {
+      if (run === 3) {
+        out += '{}'
+        run = 0
+      }
+      run++
+    } else run = 0
+    out += c
+  }
+  return out
+}
+
+// Brackets as commands, so an interval like [0, 1) or a body that opens
+// with ( passes the guard's bracket checks; KaTeX draws them the same.
+const BRACKET: Record<string, string> = { '(': '\\lparen', ')': '\\rparen', '[': '\\lbrack', ']': '\\rbrack' }
+
+const bracketsToCommands = (tex: string) =>
+  tex.replace(/(?<!\\(?:left|right|[bB]ig+[lr]?)\s*)(?<!\\)[()[\]]/g, (c: string, at: number, s: string) =>
+    command(BRACKET[c], s[at + 1]),
+  )
+
+// Inline math the desktop would draw as text, reshaped so it draws as math.
+// Each step changes the source only, never what KaTeX draws. Prose ($this is
+// text$), CJK and anything still refused after the steps are left as they came.
+function passInline(tex: string): string {
+  const body = mathBody(tex.trim())
+  if (inlineGuard(body) || CJK.test(body) || /(?<![\\\p{L}])\p{L}{2,}\s+\p{L}{2,}/u.test(outsideBraces(body))) return body
+  let s = readsAsProse(body) ? splitWords(body) : body
+  if (unbalanced(s) || s[0] === '(') s = bracketsToCommands(s)
+  if (!hasSignal(s) && !isArith(s)) s += '{}'
+  return inlineGuard(s) ? s : body
+}
+
 const wrap = (tex: string, mode: Mode, display = false) => {
   const body = tex.trim()
   if (mode === 'code') return body.includes('`') ? tex : '`' + body + '`'
-  return display ? `\n\n$$\n${mathBody(body)}\n$$\n\n` : `$${mathBody(body)}$`
+  return display ? `\n\n$$\n${mathBody(body)}\n$$\n\n` : `$${passInline(body)}$`
+}
+
+// A formula too long for inline math moves to a block of its own, but only
+// from a plain paragraph line: a block would break a table row or a list.
+const plainLine = (s: string, at: number) => {
+  const head = s.slice(s.lastIndexOf('\n', at - 1) + 1, at)
+  return !/^\s|^(?:[|>#]|[-*+]\s|\d+[.)]\s)/.test(head) && !head.includes('|')
 }
 
 // $a$ = $b$ → $a = b$, so a formula broken by spaces reads as one.
@@ -108,7 +170,7 @@ const joinMath = (s: string) => {
 
 function plain(text: string, mode: Mode): string {
   let touched = false
-  const out = text.replace(PIECE, (whole, line, dd, paren, bracket, dollar, bare) => {
+  const out = text.replace(PIECE, (whole, line, dd, paren, bracket, dollar, bare, at: number, src: string) => {
     const to = (s: string) => ((touched ||= s !== whole), s)
     if (line !== undefined) return to(wrap(line, mode, true).trim())
     if (dd !== undefined) return to(wrap(dd, mode))
@@ -116,7 +178,8 @@ function plain(text: string, mode: Mode): string {
     if (bracket !== undefined) return texish(bracket) || /[=+]/.test(bracket) ? to(wrap(bracket, mode, true)) : whole
     if (dollar !== undefined) {
       if (mode === 'code') return texish(dollar) ? to(wrap(dollar, mode)) : whole
-      const fixed = mathBody(dollar)
+      const fixed = passInline(dollar)
+      if (!inlineGuard(fixed) && fixed.length > MAX_INLINE && plainLine(src, at)) return to(wrap(dollar, mode, true))
       return fixed === dollar ? whole : to(`$${fixed}$`)
     }
     if (bare !== undefined) return bareIsTex(bare) ? to(wrap(bare, mode)) : whole
