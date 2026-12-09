@@ -131,13 +131,48 @@ const bracketsToCommands = (tex: string) =>
     command(BRACKET[c], s[at + 1]),
   )
 
+// Spaces in math mode draw nothing, so a body over the inline limit drops
+// them. Kept: a space that ends a command name before a letter (\alpha b),
+// a control space (\ ), and every space inside \text{…} and its kin.
+const TEXT_CMD = /\\(?:text(?:bf|it|rm|sf|tt|up|normal)?|mbox|hbox)\s*$/
+
+function compact(tex: string): string {
+  let out = ''
+  const textGroup: boolean[] = []
+  const inText = () => textGroup.includes(true)
+  for (let i = 0; i < tex.length; i++) {
+    const c = tex[i]
+    if (c === '\\') {
+      out += tex.slice(i, i + 2)
+      i++
+      continue
+    }
+    if (c === '{') textGroup.push(TEXT_CMD.test(out))
+    else if (c === '}') textGroup.pop()
+    if (/\s/.test(c) && !inText()) {
+      let j = i
+      while (j + 1 < tex.length && /\s/.test(tex[j + 1])) j++
+      if (/\\[A-Za-z]+$/.test(out) && /[A-Za-z]/.test(tex[j + 1] ?? '')) out += ' '
+      i = j
+      continue
+    }
+    out += c
+  }
+  return out
+}
+
 // Inline math the desktop would draw as text, reshaped so it draws as math.
 // Each step changes the source only, never what KaTeX draws. Prose ($this is
-// text$), CJK and anything still refused after the steps are left as they came.
+// text$), CJK outside \text{…} and anything still refused after the steps
+// are left as they came.
 function passInline(tex: string): string {
   const body = mathBody(tex.trim())
-  if (inlineGuard(body) || CJK.test(body) || /(?<![\\\p{L}])\p{L}{2,}\s+\p{L}{2,}/u.test(outsideBraces(body))) return body
-  let s = readsAsProse(body) ? splitWords(body) : body
+  const bare = outsideBraces(body)
+  if (inlineGuard(body) || CJK.test(bare) || /(?<![\\\p{L}])\p{L}{2,}\s+\p{L}{2,}/u.test(bare)) return body
+  let s = body.length > MAX_INLINE ? compact(body) : body
+  if (readsAsProse(s)) s = splitWords(s)
+  // the guard refuses any #: \char35 is the same glyph, {} ends its number
+  s = s.replace(/(?<!\\)\\#/g, '\\char35{}')
   if (unbalanced(s) || s[0] === '(') s = bracketsToCommands(s)
   if (!hasSignal(s) && !isArith(s)) s += '{}'
   return inlineGuard(s) ? s : body
@@ -156,12 +191,23 @@ const plainLine = (s: string, at: number) => {
   return !/^\s|^(?:[|>#]|[-*+]\s|\d+[.)]\s)/.test(head) && !head.includes('|')
 }
 
-// $a$ = $b$ → $a = b$, so a formula broken by spaces reads as one.
-const JOIN = /(?<![\\$\w])\$([^\s$][^$\n]*?)\$([ \t]*(?:[=+\-×·∈<>≤≥]|\\(?:in|times|cdot|le|ge|leq|geq|to|approx))?[ \t]*)\$([^$\n]*?[^\s$])\$(?![\d$])/
+// $a$ = $b$ → $a = b$, and $\in$ $\mathbb{R}$ → $\in \mathbb{R}$, so a
+// formula broken by an operator reads as one. Some operator is required,
+// between the two or at their facing ends: $x$ $y$ are two formulas, and
+// joining them changes the meaning and can push the body past the limit.
+const OP = String.raw`(?:[=+\-×·∈<>≤≥]|\\(?:in|times|cdot|le|ge|leq|geq|to|approx)(?![A-Za-z]))`
+const JOIN = new RegExp(
+  String.raw`(?<![\\$\w])\$([^\s$][^$\n]*?)\$([ \t]*(${OP})?[ \t]*)\$([^$\n]*?[^\s$])\$(?![\d$])`,
+  'g',
+)
+const ENDS_IN_OP = new RegExp(`${OP}$`)
+const STARTS_WITH_OP = new RegExp(`^${OP}`)
 
 const joinMath = (s: string) => {
   for (let i = 0; i < 50; i++) {
-    const next = s.replace(JOIN, (_, a, sep, b) => `$${a}${sep}${b}$`)
+    const next = s.replace(JOIN, (whole, a: string, sep: string, op: string | undefined, b: string) =>
+      op !== undefined || ENDS_IN_OP.test(a) || STARTS_WITH_OP.test(b) ? `$${a}${sep}${b}$` : whole,
+    )
     if (next === s) return s
     s = next
   }

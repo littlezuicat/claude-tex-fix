@@ -44,6 +44,8 @@ test('math the desktop guard refuses is reshaped to pass it', () => {
   expect(fixTex('$softmax(x)$')).toBe('$sof{}tma{}x(x)$')
   // a body opening with ( that is not arithmetic: brackets as commands
   expect(fixTex('区间 $(a, b]$')).toBe(R`区间 $\lparen a, b\rbrack$`)
+  // the guard refuses any #
+  expect(fixTex(R`$\#$ 与 $\#1$`)).toBe(R`$\char35{}$ 与 $\char35{}1$`)
   // too long for inline, on a plain line: a block of its own
   const long = R`$\mathcal{L} = \lambda_1 \|x - \hat{x}\|_2^2 + \lambda_2 \mathrm{KL}(q(z|x) \| p(z))$`
   expect(fixTex('长式 ' + long + ' 结束')).toBe(
@@ -52,6 +54,22 @@ test('math the desktop guard refuses is reshaped to pass it', () => {
   // … but not from a list item or a table row
   expect(fixTex('- 列表 ' + long)).not.toContain('\n$$')
   expect(fixTex('| a | ' + long + ' |')).not.toContain('\n$$')
+})
+
+test('neighbouring formulas join only across an operator', () => {
+  expect(fixTex('$x_i^2$ $X_{ij}$ $W_Q$')).toBe('$x_{i}^2$ $X_{ij}$ $W_{Q}$')
+  expect(fixTex('$a_i$ = $b_i$')).toBe('$a_{i} = b_{i}$')
+})
+
+test('a body over the inline limit drops the spaces math mode ignores', () => {
+  // 62 characters as written, 60 once r = loses its spaces; CJK inside \text{} is fine
+  const ratio = R`$r = \dfrac{\pi_\theta(\text{轨迹})}{\pi_{\text{old}}(\text{轨迹})}$`
+  expect(fixTex('- **' + ratio + '**：现在')).toBe(R`- **$r=\dfrac{\pi_\theta(\text{轨迹})}{\pi_{\text{old}}(\text{轨迹})}$**：现在`)
+  // a space ending a command before a letter, a control space and \text spaces stay
+  const kept = R`$\alpha b + \beta\ c + \text{a b c d e f g h} + x_1 + x_2 + x_3 + y$`
+  expect(fixTex('- ' + kept)).toBe(R`- $\alpha b+\beta\ c+\text{a b c d e f g h}+x_{1}+x_{2}+x_{3}+y$`)
+  // short bodies keep their spaces
+  expect(fixTex('$a = b$')).toBe('$a = b$')
 })
 
 test('every reshaped formula passes the guard', () => {
