@@ -1,10 +1,14 @@
 // The desktop transcript's own test for inline $…$, ported from the app's
 // markdown bundle (its `inlineGuard` for single-dollar math). A formula it
-// refuses is drawn as plain text, dollars and all. Only the part that looks
-// at the formula's body is ported: the checks on the characters around the
-// dollars accept everything the transcript can hold.
+// refuses is drawn as plain text, dollars and all.
 //
-// It refuses a body that:
+// It looks at the characters around the dollars (`aroundOk`):
+//   - before the opening $, after skipping * _ ~: nothing, whitespace, ( or [,
+//     or any non-ASCII character (CJK and its punctuation pass, " ' : , = do not)
+//   - after the closing $: nothing, whitespace, one of . , ; : ! ? ) ] * _ ~ | - ` [ <,
+//     or any non-ASCII character (" ' ( { = / and letters do not pass)
+//
+// And it refuses a body (`inlineGuard`) that:
 //   - is empty, longer than 60 characters, or starts or ends with whitespace
 //   - holds $ ` \( or \| \. \+ \* \? \0-9
 //   - ends with an operator or an opening mark (-, +, *, =, <, >, /, ^, _, (, {, [, ,, :, ;, \)
@@ -19,6 +23,30 @@
 
 export const MAX_INLINE = 60
 
+const nonAscii = (c: string) => c.charCodeAt(0) > 0x7f && c !== '' && c !== '￿'
+
+const SKIPPED = new Set(['*', '_', '~', ''])
+const OPENS_AFTER = new Set([' ', '\t', '\n', '(', '['])
+const CLOSES_BEFORE = new Set([...' \t\r\n.,;:!?)]*_~|-`[<'])
+
+// Whether the text up to the opening $ lets the transcript draw the formula.
+export function openOk(before: string): boolean {
+  let n = before.length - 1
+  while (n >= 0 && n >= before.length - 65 && SKIPPED.has(before[n])) n--
+  const b = before[n]
+  return b === undefined || OPENS_AFTER.has(b) || nonAscii(b)
+}
+
+// Whether the text past the closing $ lets the transcript draw the formula.
+export function closeOk(after: string): boolean {
+  let i = 0
+  while (after[i] === '') if (++i > 8) return false
+  const a = after[i]
+  if (a === '\\') return after[i + 1] === undefined || after[i + 1] === '\n' || after[i + 1] === '\r'
+  return a === undefined || CLOSES_BEFORE.has(a) || nonAscii(a)
+}
+
+export const aroundOk = (before: string, after: string) => openOk(before) && closeOk(after)
 const SIGNAL = /[\\^{}=<>|!+]/
 
 export const hasSignal = (l: string) =>

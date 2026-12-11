@@ -56,6 +56,93 @@ test('math the desktop guard refuses is reshaped to pass it', () => {
   expect(fixTex('| a | ' + long + ' |')).not.toContain('\n$$')
 })
 
+test('a formula glued to ASCII the guard refuses gets an invisible word joiner', () => {
+  const J = '⁠'
+  expect(fixTex('这就是 "$I_{syn}$"的原因。')).toBe(`这就是 "${J}$I_{syn}$${J}"的原因。`)
+  expect(fixTex("定义:$x_i$, 以及 '$a$'")).toBe(`定义:${J}$x_{i}$, 以及 '${J}$a$${J}'`)
+  expect(fixTex('函数 $f$(x) 和第 $k$th 项')).toBe(`函数 $f$${J}(x) 和第 $k$${J}th 项`)
+  // CJK quotes, spaces and punctuation the guard accepts get nothing
+  expect(fixTex('这就是“$I_{syn}$”的原因，$x$。')).toBe('这就是“$I_{syn}$”的原因，$x$。')
+  // a letter glued to the opening $ is not math
+  expect(fixTex('价格 US$5 和 $10')).toBe('价格 US$5 和 $10')
+})
+
+test('a matrix row break \\\\ becomes \\cr inline', () => {
+  expect(fixTex(R`矩阵 $\begin{bmatrix}5&0\\0&0\end{bmatrix}$ 的秩`)).toBe(R`矩阵 $\begin{bmatrix}5&0\cr0&0\end{bmatrix}$ 的秩`)
+  expect(fixTex(R`$\begin{cases}a\\b\end{cases}$`)).toBe(R`$\begin{cases}a\cr b\end{cases}$`)
+})
+
+test('a long formula in a list item becomes a $$ block indented under the item', () => {
+  const long = R`\mathcal{L} = \lambda_1 \|x - \hat{x}\|_2^2 + \lambda_2 \mathrm{KL}(q(z|x) \| p(z))`
+  const out = R`\mathcal{L} = \lambda_{1} \Vert x - \hat{x}\Vert_{2}^2 + \lambda_{2} \mathrm{KL}(q(z|x) \Vert p(z))`
+  // at the end of the line
+  expect(fixTex('- 损失：$' + long + '$')).toBe('- 损失：\n\n  $$\n  ' + out + '\n  $$')
+  // with text after it, which carries on in the item
+  expect(fixTex('1. 损失 $' + long + '$ 结束\n2. 下一项')).toBe('1. 损失 \n\n   $$\n   ' + out + '\n   $$\n\n    结束\n2. 下一项')
+  // right after a bare marker the block opens on the next line
+  expect(fixTex('- $' + long + '$')).toBe('- \n  $$\n  ' + out + '\n  $$')
+  // a nested item
+  expect(fixTex('  - 子项 $' + long + '$')).toBe('  - 子项 \n\n    $$\n    ' + out + '\n    $$')
+})
+
+test('emphasis around nothing but a long formula goes, so it becomes a block', () => {
+  const long = R`\mathcal{L} = \lambda_1 \|x - \hat{x}\|_2^2 + \lambda_2 \mathrm{KL}(q(z|x) \| p(z))`
+  const out = R`\mathcal{L} = \lambda_{1} \Vert x - \hat{x}\Vert_{2}^2 + \lambda_{2} \mathrm{KL}(q(z|x) \Vert p(z))`
+  expect(fixTex('- 加粗：**$' + long + '$**')).toBe('- 加粗：\n\n  $$\n  ' + out + '\n  $$')
+  expect(fixTex('段落 *$' + long + '$* 结束')).toBe('段落 \n\n$$\n' + out + '\n$$\n\n 结束')
+  // short formulas keep their emphasis
+  expect(fixTex('**$x_i$**')).toBe('**$x_{i}$**')
+})
+
+test('a long formula a block would break shows its TeX as code', () => {
+  const long = R`\mathcal{L} = \lambda_1 \|x - \hat{x}\|_2^2 + \lambda_2 \mathrm{KL}(q(z|x) \| p(z))`
+  // inside emphasis that holds more than the formula
+  expect(fixTex('- **说明 $' + long + '$**：')).toBe('- **说明 `' + long + '`**：')
+  expect(fixTex('- **说明 $' + long + '$ 之后**')).toBe('- **说明 `' + long + '` 之后**')
+  // in a table cell, bars escaped so the cell holds
+  expect(fixTex('| a | $' + long + '$ |')).toBe('| a | `' + long.replace(/\|/g, '\\|') + '` |')
+})
+
+test('a bar inside a formula in a table row becomes \\vert, so the cell holds', () => {
+  expect(fixTex('| 条件概率 | $p(y|x)$ |')).toBe(R`| 条件概率 | $p(y\vert x)$ |`)
+  expect(fixTex('| 绝对值 | $|a - b|$ |')).toBe(R`| 绝对值 | $\vert a - b\vert$ |`)
+  expect(fixTex(R`| 范数 | $\|x\|_2$ |`)).toBe(R`| 范数 | $\Vert x\Vert_{2}$ |`)
+  // outside a table a bar stays a bar
+  expect(fixTex('$p(y|x)$')).toBe('$p(y|x)$')
+})
+
+test('more bodies the guard refuses are reshaped', () => {
+  // spaces inside the dollars, when the body is TeX
+  expect(fixTex(R`有空格 $ x_i $ 与 $ \alpha $`)).toBe(R`有空格 $x_{i}$ 与 $\alpha$`)
+  // ending in an operator or an escaped _ , : ;
+  expect(fixTex('$:=$')).toBe(R`$\relax:={}$`)
+  expect(fixTex(R`$\_$`)).toBe(R`$\_{}$`)
+  // opening with {, or without an ASCII letter, digit or command
+  expect(fixTex('$' + R`{}^{14}C$`)).toBe(R`$\relax{}^{14}C$`)
+  expect(fixTex('$α + β$')).toBe(R`$\relax α + β$`)
+})
+
+test('what only looks like math stays as written', () => {
+  for (const s of [
+    '花 $5 买了 $x$ 个',
+    '链接 [a_b](https://x.y/a_b_c) 与 ![a_b](img_x.png)',
+    '邮箱 a_b@c.com 与 @user_name',
+    '模板 $' + '{a}$' + '{b} 与 echo $1 $@',
+    '价格 $10-$20 与 $3.50 和 $4',
+    '环境变量 $CUDA_HOME 与 $PYTHONPATH',
+    '$ a b $',
+  ])
+    expect(fixTex(s)).toBe(s)
+})
+
+test('a long formula in a quote or ending a heading becomes a block there', () => {
+  const long = R`\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{rec}} + \lambda_1 \mathcal{L}_{\text{perc}} + \lambda_2 \mathcal{L}_{\text{adv}}`
+  const out = R`\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{rec}} + \lambda_{1} \mathcal{L}_{\text{perc}} + \lambda_{2} \mathcal{L}_{\text{adv}}`
+  expect(fixTex('> 引用 $' + long + '$ 结束')).toBe('> 引用 \n>\n> $$\n> ' + out + '\n> $$\n>\n>  结束')
+  expect(fixTex('> - 引用里的列表 $' + long + '$')).toBe('> - 引用里的列表 \n>\n>   $$\n>   ' + out + '\n>   $$')
+  expect(fixTex('## 标题 $' + long + '$')).toBe('## 标题 \n\n$$\n' + out + '\n$$\n\n')
+})
+
 test('neighbouring formulas join only across an operator', () => {
   expect(fixTex('$x_i^2$ $X_{ij}$ $W_Q$')).toBe('$x_{i}^2$ $X_{ij}$ $W_{Q}$')
   expect(fixTex('$a_i$ = $b_i$')).toBe('$a_{i} = b_{i}$')

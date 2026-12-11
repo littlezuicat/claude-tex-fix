@@ -13,7 +13,18 @@
 // mode 'math': the forms above (surfaces with KaTeX).
 // mode 'code': wrap in `…` (surfaces without math: keeps the text intact).
 
-import { CJK, MAX_INLINE, hasSignal, inlineGuard, isArith, outsideBraces, readsAsProse, unbalanced } from './guard'
+import {
+  CJK,
+  MAX_INLINE,
+  closeOk,
+  hasSignal,
+  inlineGuard,
+  isArith,
+  openOk,
+  outsideBraces,
+  readsAsProse,
+  unbalanced,
+} from './guard'
 
 export type Mode = 'math' | 'code'
 
@@ -55,14 +66,19 @@ const PIECE = new RegExp(
     String.raw`\\\(([\s\S]+?)\\\)`, // 3: \( … \)
     String.raw`\\\[([\s\S]+?)\\\]`, // 4: \[ … \]
     String.raw`(?<![\\$\w])\$(?!\s)([^$\n]*?[^\s$\\])\$(?![\d$])`, // 5: $ … $
-    String.raw`(?<![A-Za-z0-9\\/:.\-_])(${ATOM})(?![A-Za-z0-9_{]|\.[A-Za-z0-9])`, // 6: bare
+    // 5b: $ x_i $ with spaces inside, only when TeX lies before the next $
+    // (so the $5 of "$5 买了 $x$" is never paired with the $ of $x$)
+    String.raw`(?<![\\$\w])\$(?=[^$\n]*?[\\_^{][^$\n]*\$)([ \t]+[^$\n]*?[^\s$][ \t]*|[^\s$][^$\n]*?[ \t]+)\$(?![\d$])`,
+    // 6: bare TeX; not inside an address (a_b@c.com, @user_name) or link text ([a_b](url))
+    String.raw`(?<![A-Za-z0-9\\/:.\-_@])(${ATOM})(?![A-Za-z0-9_{@]|\.[A-Za-z0-9]|\]\()`,
   ].join('|'),
   'gm',
 )
 
 // Text that must stay as written: code spans, $$ blocks over several lines,
-// link targets, URLs.
-const KEEP = /(`+)[\s\S]*?\1(?!`)|^[ \t]*\$\$[ \t]*\n[\s\S]*?\n[ \t]*\$\$[ \t]*$|\]\([^)\n]*\)|<https?:[^>\n]*>|https?:\/\/[^\s)>\]]+/gm
+// links with their text ([a_b](url) names a thing, it is not math), URLs.
+const KEEP =
+  /(`+)[\s\S]*?\1(?!`)|^[ \t]*\$\$[ \t]*\n[\s\S]*?\n[ \t]*\$\$[ \t]*$|!?\[[^\]\n]*\]\([^)\n]*\)|\]\([^)\n]*\)|<https?:[^>\n]*>|https?:\/\/[^\s)>\]]+/gm
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})/
 
@@ -78,7 +94,7 @@ const bareIsTex = (s: string) =>
 // KaTeX's named forms mean the same and carry no escape.
 // A command name takes a space after it only when a letter follows: the
 // transcript refuses inline math that ends in whitespace ($\rbrace $).
-const command = (name: string, next: string | undefined) => name + (/[A-Za-z]/.test(next ?? '') ? ' ' : '')
+const command = (name: string, next: string | undefined) => name + (/\p{L}/u.test(next ?? '') ? ' ' : '')
 
 const NAMED: Record<string, string> = { '|': '\\Vert', '{': '\\lbrace', '}': '\\rbrace' }
 
@@ -173,15 +189,87 @@ function passInline(tex: string): string {
   if (readsAsProse(s)) s = splitWords(s)
   // the guard refuses any #: \char35 is the same glyph, {} ends its number
   s = s.replace(/(?<!\\)\\#/g, '\\char35{}')
+  s = rowBreaks(s)
+  // the guard refuses a body ending in _ , : ; even escaped (\_ \, \: \;)
+  if (/(?<!\\)\\[_,:;]$/.test(s)) s += '{}'
   if (unbalanced(s) || s[0] === '(') s = bracketsToCommands(s)
   if (!hasSignal(s) && !isArith(s)) s += '{}'
+  // a body ending in an operator ($:=$, $a =$): {} ends it the same
+  if (/(?:(?<![_^])[-+*]|[=<>/^_({[,:;])$/.test(s)) s += '{}'
+  // a body opening with { (${}^{14}C$), or with no ASCII letter, digit or
+  // command ($α + β$): \relax draws nothing and gives the guard both
+  // (a lone {name} is a template or shell variable, not math: left alone)
+  if ((s[0] === '{' && /[\\^_]/.test(s)) || !/[A-Za-z0-9\\]/.test(s)) s = command('\\relax', s[0]) + s
   return inlineGuard(s) ? s : body
 }
 
-const wrap = (tex: string, mode: Mode, display = false) => {
+// The inline guard refuses \\ (a matrix row break): \cr ends a row the same,
+// but KaTeX defines \cr only inside an environment, so only bodies with
+// \begin{…} change. \\[2pt] keeps its form, as \cr takes no spacing argument.
+const rowBreaks = (tex: string) =>
+  tex.includes('\\begin{')
+    ? tex.replace(/(?<!\\)\\\\(?!\[)/g, (_, at: number, s: string) => command('\\cr', s[at + 2]))
+    : tex
+
+const display = (tex: string) => `\n\n$$\n${mathBody(tex.trim())}\n$$\n\n`
+
+// Inline math in the form the transcript draws: $…$ while it fits the
+// inline guard. Past its 60 characters inline math never draws (\(…\) does
+// not either, checked on screen), so the formula becomes a $$ block: from a
+// plain paragraph line as is, from a list item indented under the item. In
+// a table cell, or wrapped in emphasis a block would break, the TeX shows
+// as code instead.
+function inlineMath(tex: string, src: string, at: number, len: number): string {
+  const table = tableRow(src, at)
+  const body = table ? tableBars(tex) : tex
+  const fixed = passInline(body)
+  if (inlineGuard(fixed) || fixed.length <= MAX_INLINE) return `$${fixed}$`
+  if (plainLine(src, at)) return display(body)
+  const head = src.slice(src.lastIndexOf('\n', at - 1) + 1, at)
+  const end = src.indexOf('\n', at + len)
+  const rest = src.slice(at + len, end < 0 ? src.length : end)
+  // a heading ending in the formula: the block goes under the heading
+  if (/^ {0,3}#{1,6}\s/.test(head) && rest.trim() === '') return display(body)
+  const container = table ? null : containerOf(head)
+  const openEmphasis = (head.match(/\*\*|__/g) ?? []).length % 2 === 1
+  const wrapped = openEmphasis || /[*_~]/.test(src[at - 1] ?? '') || /[*_~]/.test(src[at + len] ?? '')
+  if (container !== null && !wrapped) return containedBlock(body, container, head, rest)
+  // in a table cell \| keeps a bar inside the cell
+  return '`' + (table ? tex.trim().replace(/\|/g, '\\|') : tex.trim()) + '`'
+}
+
+// The prefix that continues the block a line belongs to: any quote markers,
+// then the content column of a list item (past its marker on the item's
+// first line, or the leading spaces of a continuation line). `blank` is a
+// line that separates blocks without leaving it: empty in a list, > in a quote.
+type Container = { indent: string; blank: string }
+
+function containerOf(head: string): Container | null {
+  const quote = /^(?: {0,3}> ?)*/.exec(head)![0]
+  const inner = head.slice(quote.length)
+  const marker = /^( *)([-*+]|\d{1,9}[.)])( +)/.exec(inner)
+  const pad = marker ? ' '.repeat(marker[0].length) : (/^( +)\S/.exec(inner)?.[1] ?? '')
+  if (quote === '' && pad === '') return null
+  return { indent: quote + pad, blank: quote.trimEnd() }
+}
+
+// A $$ block inside the list item or quote. After a bare marker (- $…$) the
+// block starts on the next line, as an item may open with only one blank line.
+function containedBlock(tex: string, { indent, blank }: Container, head: string, rest: string): string {
+  const open = /^(?: {0,3}> ?)*\s*(?:[-*+]|\d{1,9}[.)])?\s*$/.test(head) ? '\n' : `\n${blank}\n`
+  const block = `${indent}$$\n${indent}${mathBody(tex.trim())}\n${indent}$$`
+  return open + block + (rest.trim() === '' ? '' : `\n${blank}\n${indent}`)
+}
+
+// A table row: a bar inside a formula would end the cell, \vert draws the same.
+const tableRow = (s: string, at: number) => /^\s*\|/.test(s.slice(s.lastIndexOf('\n', at - 1) + 1, at))
+
+const tableBars = (tex: string) => tex.replace(/(?<!\\)\|/g, (_, at: number, s: string) => command('\\vert', s[at + 1]))
+
+const wrap = (tex: string, mode: Mode, isDisplay = false) => {
   const body = tex.trim()
   if (mode === 'code') return body.includes('`') ? tex : '`' + body + '`'
-  return display ? `\n\n$$\n${mathBody(body)}\n$$\n\n` : `$${passInline(body)}$`
+  return isDisplay ? display(body) : `$${passInline(body)}$`
 }
 
 // A formula too long for inline math moves to a block of its own, but only
@@ -214,25 +302,64 @@ const joinMath = (s: string) => {
   return s
 }
 
+// Emphasis that holds nothing but a formula too long for inline math would
+// stop it becoming a block, and draws nothing on KaTeX anyway: it goes.
+const EMPHASIZED_MATH = /(\*\*|__|\*|_)\$([^\s$][^$\n]*[^\s$\\])\$\1/g
+
+const unwrapLongMath = (text: string) =>
+  text.replace(EMPHASIZED_MATH, (m: string, _mark: string, body: string) => {
+    const fixed = passInline(body)
+    return !inlineGuard(fixed) && fixed.length > MAX_INLINE ? `$${body}$` : m
+  })
+
 function plain(text: string, mode: Mode): string {
   let touched = false
-  const out = text.replace(PIECE, (whole, line, dd, paren, bracket, dollar, bare, at: number, src: string) => {
+  if (mode === 'math') {
+    const unwrapped = unwrapLongMath(text)
+    touched = unwrapped !== text
+    text = unwrapped
+  }
+  const out = text.replace(PIECE, (whole, line, dd, paren, bracket, dollar, spaced, bare, at: number, src: string) => {
     const to = (s: string) => ((touched ||= s !== whole), s)
     if (line !== undefined) return to(wrap(line, mode, true).trim())
-    if (dd !== undefined) return to(wrap(dd, mode))
-    if (paren !== undefined) return texish(paren) || /[=+]/.test(paren) ? to(wrap(paren, mode)) : whole
+    if (dd !== undefined) return to(mode === 'code' ? wrap(dd, mode) : inlineMath(dd, src, at, whole.length))
+    if (paren !== undefined) {
+      if (!texish(paren) && !/[=+]/.test(paren)) return whole
+      return to(mode === 'code' ? wrap(paren, mode) : inlineMath(paren, src, at, whole.length))
+    }
     if (bracket !== undefined) return texish(bracket) || /[=+]/.test(bracket) ? to(wrap(bracket, mode, true)) : whole
     if (dollar !== undefined) {
       if (mode === 'code') return texish(dollar) ? to(wrap(dollar, mode)) : whole
-      const fixed = passInline(dollar)
-      if (!inlineGuard(fixed) && fixed.length > MAX_INLINE && plainLine(src, at)) return to(wrap(dollar, mode, true))
-      return fixed === dollar ? whole : to(`$${fixed}$`)
+      const out = inlineMath(dollar, src, at, whole.length)
+      return out === whole ? whole : to(out)
+    }
+    if (spaced !== undefined) {
+      // the guard refuses spaces inside the dollars; prose with spaces stays
+      if (!texish(spaced) || CJK.test(outsideBraces(spaced))) return whole
+      return to(mode === 'code' ? wrap(spaced, mode) : inlineMath(spaced.trim(), src, at, whole.length))
     }
     if (bare !== undefined) return bareIsTex(bare) ? to(wrap(bare, mode)) : whole
     return whole
   })
-  return mode === 'math' && touched ? joinMath(out) : out
+  if (mode === 'code') return out
+  return fenceAround(touched ? joinMath(out) : out)
 }
+
+// The transcript also refuses a formula glued to some ASCII characters:
+// "$x$" in straight quotes, :$x$, $f$(x), $k$th. A word joiner (U+2060) is
+// invisible and non-ASCII, which the guard accepts on either side. A letter
+// or digit glued to the opening $ (US$5) means it is not math: left alone.
+const WJ = '⁠'
+const INLINE = /(?<![\\$])\$(?![\s$])([^$\n]*?[^\s$\\])\$(?!\$)/g
+
+const fenceAround = (s: string) =>
+  s.replace(INLINE, (m: string, body: string, at: number, src: string) => {
+    if (!inlineGuard(body)) return m
+    const before = src.slice(Math.max(0, at - 80), at)
+    const after = src.slice(at + m.length, at + m.length + 12)
+    if (/[A-Za-z0-9]$/.test(before) || /^\d/.test(after)) return m
+    return (openOk(before) ? '' : WJ) + m + (closeOk(after) ? '' : WJ)
+  })
 
 function prose(text: string, mode: Mode): string {
   let out = ''
